@@ -1,0 +1,79 @@
+@import "tailwindcss";
+
+@layer base {
+  :root {
+    /* SOTA Brand Color Tokens */
+    --sota-surface-base: #000000;
+    --sota-surface-muted: #fdfdfd;
+    --sota-surface-raised: #fbf9f5;
+    --sota-text-primary: #212529;
+    --sota-text-secondary: #ffffff;
+    --sota-text-tertiary: #007bff;
+    --sota-text-link: #0056b3;
+    --sota-text-inverse: #333333;
+
+    /* SOTA Borders, Amber Accent & Shadows */
+    --sota-border: rgba(47, 40, 29, 0.12);
+    --sota-border-strong: rgba(33, 37, 41, 0.22);
+    --sota-amber: #ff9800;
+    --sota-shadow-1: 0px 14px 34px 0px rgba(0, 0, 0, 0.24);
+    --sota-shadow-2: 0px 3px 8px 0px rgba(47, 40, 29, 0.07);
+    --sota-shadow-3: 3px 3px 0px 0px rgba(255, 152, 0, 0.22);
+    --sota-shadow-4: 0px 10px 30px 0px rgba(255, 106, 0, 0.28);
+
+    /* Radii & Motion */
+    --sota-radius-xs: 8px;
+    --sota-radius-sm: 11px;
+    --sota-radius-md: 16px;
+    --sota-radius-lg: 18px;
+    --sota-duration-instant: 200ms;
+    --sota-duration-fast: 250ms;
+  }
+
+  html,
+  body {
+    font-family: "Be Vietnam Pro", "Roboto", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    background-color: var(--sota-surface-muted);
+    color: var(--sota-text-primary);
+    margin: 0;
+    padding: 0;
+    overflow-x: hidden;
+  }
+
+  button:focus-visible,
+  a:focus-visible,
+  input:focus-visible,
+  textarea:focus-visible,
+  select:focus-visible {
+    outline: 2px solid var(--sota-text-tertiary);
+    outline-offset: 2px;
+  }
+}
+
+.drafting-grid {
+  background-color: var(--sota-surface-raised);
+  background-image: radial-gradient(rgba(47, 40, 29, 0.15) 1px, transparent 1px);
+  background-size: 20px 20px;
+}
+
+.font-nameplate {
+  font-family: Georgia, "Times New Roman", serif;
+}
+
+.font-script {
+  font-family: "Dancing Script", Georgia, cursive;
+}
+
+.studio-hairline {
+  border-color: var(--sota-border);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}

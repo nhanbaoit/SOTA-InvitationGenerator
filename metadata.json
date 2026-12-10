@@ -1,0 +1,6 @@
+{
+  "name": "Trình Tạo Thiệp Mời Sự Kiện",
+  "description": "Ứng dụng tạo, tùy chỉnh và xuất thiệp mời sự kiện cao cấp theo giao diện chia đôi màn hình chuyên nghiệp.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
