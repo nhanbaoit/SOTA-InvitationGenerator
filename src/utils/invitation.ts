@@ -7,6 +7,7 @@ import type {
 
 export const SHEETS_URL_STORAGE_KEY = 'invitation_studio_apps_script_url_v1';
 export const SENDER_STORAGE_KEY = 'invitation_studio_sender_saved_v1';
+export const NAMEPLATE_RECTS_STORAGE_KEY = 'invitation_studio_nameplate_rects_v1';
 
 export const BRAND_LOGO_URL = '/assets/aistudio/logo-9949_7487bf09.png';
 
@@ -53,6 +54,47 @@ export function getSummitNameplateRect(cropLeftHalf: boolean): NameplateBoxRect 
     widthPct: 45.6,
     heightPct: 10.4,
   };
+}
+
+function roundOneDecimal(value: number): number {
+  return Math.round(value * 10) / 10;
+}
+
+export function clampNameplateRect(rect: NameplateBoxRect): NameplateBoxRect {
+  const widthPct = roundOneDecimal(
+    Math.min(96, Math.max(20, Number.isFinite(rect.widthPct) ? rect.widthPct : 50))
+  );
+  const heightPct = roundOneDecimal(
+    Math.min(35, Math.max(5, Number.isFinite(rect.heightPct) ? rect.heightPct : 10))
+  );
+  const leftPct = roundOneDecimal(
+    Math.min(100 - widthPct, Math.max(0, Number.isFinite(rect.leftPct) ? rect.leftPct : 0))
+  );
+  const topPct = roundOneDecimal(
+    Math.min(100 - heightPct, Math.max(0, Number.isFinite(rect.topPct) ? rect.topPct : 0))
+  );
+  return { topPct, leftPct, widthPct, heightPct };
+}
+
+export function encodeNameplateRectParam(rect: NameplateBoxRect): string {
+  const safe = clampNameplateRect(rect);
+  return `${safe.topPct},${safe.leftPct},${safe.widthPct},${safe.heightPct}`;
+}
+
+export function decodeNameplateRectParam(
+  raw: string | null
+): NameplateBoxRect | null {
+  if (!raw) return null;
+  const parts = raw.split(',').map((item) => Number(item));
+  if (parts.length !== 4 || parts.some((num) => !Number.isFinite(num))) {
+    return null;
+  }
+  return clampNameplateRect({
+    topPct: parts[0],
+    leftPct: parts[1],
+    widthPct: parts[2],
+    heightPct: parts[3],
+  });
 }
 
 export function getCardPreviewSize(
@@ -130,10 +172,6 @@ export const REQUIRED_FIELDS: Array<{
 }> = [
   { key: 'recipientName', label: 'Tên người nhận' },
   { key: 'senderName', label: 'Tên người gửi' },
-  { key: 'eventName', label: 'Tên buổi tiệc / sự kiện' },
-  { key: 'eventDate', label: 'Ngày tổ chức' },
-  { key: 'eventTime', label: 'Giờ đón khách' },
-  { key: 'eventLocation', label: 'Địa điểm' },
 ];
 
 export function validateInvitation(data: InvitationData): ValidationErrors {
@@ -180,13 +218,17 @@ export function encodeShareUrl(
   pathname: string,
   data: InvitationData,
   templateId: TemplateId,
-  showBrandLogo = true
+  showBrandLogo = true,
+  nameplateRect?: NameplateBoxRect | null
 ): string {
   const params = new URLSearchParams();
   params.set('view', '1');
   params.set('tpl', templateId);
   if (!showBrandLogo) {
     params.set('logo', '0');
+  }
+  if (nameplateRect) {
+    params.set('nr', encodeNameplateRectParam(nameplateRect));
   }
   params.set('rh', data.recipientHonorific);
   params.set('rn', data.recipientName);
@@ -207,6 +249,7 @@ export interface DecodedShareState {
   isRecipientView: boolean;
   templateId: TemplateId;
   showBrandLogo: boolean;
+  nameplateRect: NameplateBoxRect | null;
   data: InvitationData;
 }
 
@@ -218,12 +261,14 @@ export function decodeShareParams(search: string): DecodedShareState {
     ? rawTpl
     : 'global-summit';
   const showBrandLogo = params.get('logo') !== '0';
+  const nameplateRect = decodeNameplateRectParam(params.get('nr'));
 
   if (!isRecipientView) {
     return {
       isRecipientView: false,
       templateId,
       showBrandLogo,
+      nameplateRect,
       data: { ...DEFAULT_INVITATION },
     };
   }
@@ -232,6 +277,7 @@ export function decodeShareParams(search: string): DecodedShareState {
     isRecipientView: true,
     templateId,
     showBrandLogo,
+    nameplateRect,
     data: {
       recipientHonorific: params.get('rh') ?? '',
       recipientName: params.get('rn') ?? DEFAULT_INVITATION.recipientName,
@@ -277,12 +323,15 @@ export function isValidAppsScriptUrl(url: string): boolean {
 }
 
 export const APPS_SCRIPT_SNIPPET = `function doPost(e) {
+  var lock = LockService.getScriptLock();
+  lock.waitLock(30000);
   try {
     var sheet = SpreadsheetApp.getActiveSpreadsheet().getActiveSheet();
     if (sheet.getLastRow() === 0) {
       sheet.appendRow([
-        'Thời gian gửi',
-        'Mẫu thiệp',
+        'Thứ tự',
+        'Thời gian tạo',
+        'Ảnh thiệp mời',
         'Danh xưng',
         'Tên người nhận',
         'Chức danh / Đơn vị',
@@ -294,12 +343,40 @@ export const APPS_SCRIPT_SNIPPET = `function doPost(e) {
         'Địa điểm',
         'Lời mời / Ghi chú'
       ]);
+      sheet.setColumnWidth(3, 180);
     }
 
     var data = JSON.parse(e.postData.contents);
+    var rowIndex = sheet.getLastRow() + 1;
+    var orderNo = data.stackOrder || (rowIndex - 1);
+
+    var imageCell = '';
+    if (data.imageBase64) {
+      var rawBase64 = data.imageBase64.replace(/^data:image\\/\\w+;base64,/, '');
+      var mimeType = data.imageMimeType || 'image/jpeg';
+      var ext = mimeType === 'image/png' ? 'png' : 'jpg';
+      var bytes = Utilities.base64Decode(rawBase64);
+      var blob = Utilities.newBlob(
+        bytes,
+        mimeType,
+        (data.imageFilename || ('thiep-' + orderNo)) + '.' + ext
+      );
+
+      var folders = DriveApp.getFoldersByName('Thiep Moi Su Kien - Anh');
+      var folder = folders.hasNext()
+        ? folders.next()
+        : DriveApp.createFolder('Thiep Moi Su Kien - Anh');
+      var file = folder.createFile(blob);
+      file.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.VIEW);
+
+      var imageUrl = 'https://drive.google.com/uc?export=view&id=' + file.getId();
+      imageCell = '=IMAGE("' + imageUrl + '", 1)';
+    }
+
     sheet.appendRow([
-      new Date(),
-      data.templateName || data.templateId || '',
+      orderNo,
+      data.createdAt || new Date(),
+      imageCell,
       data.recipientHonorific || '',
       data.recipientName || '',
       data.recipientTitle || '',
@@ -312,12 +389,18 @@ export const APPS_SCRIPT_SNIPPET = `function doPost(e) {
       data.eventNote || ''
     ]);
 
+    if (imageCell) {
+      sheet.setRowHeight(rowIndex, 190);
+    }
+
     return ContentService
-      .createTextOutput(JSON.stringify({ status: 'ok' }))
+      .createTextOutput(JSON.stringify({ status: 'ok', row: rowIndex }))
       .setMimeType(ContentService.MimeType.JSON);
   } catch (err) {
     return ContentService
       .createTextOutput(JSON.stringify({ status: 'error', message: err.toString() }))
       .setMimeType(ContentService.MimeType.JSON);
+  } finally {
+    lock.releaseLock();
   }
 }`;

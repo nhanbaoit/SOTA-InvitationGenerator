@@ -5,7 +5,8 @@ import type {
   InvitationData,
   TemplateId,
 } from '../types/invitation';
-import { getCardPreviewSize } from '../utils/invitation';
+import type { NameplateBoxRect } from '../utils/invitation';
+import { computeAdaptiveCardSize } from '../utils/smartSlots';
 import { InvitationCard } from './InvitationCard';
 
 interface RecipientViewProps {
@@ -13,6 +14,7 @@ interface RecipientViewProps {
   data: InvitationData;
   customBg: CustomBackgroundState;
   showBrandLogo: boolean;
+  nameplateRect?: NameplateBoxRect | null;
   cardRef: RefObject<HTMLDivElement | null>;
   isExportingPng: boolean;
   onDownloadPng: () => void;
@@ -23,6 +25,7 @@ export function RecipientView({
   data,
   customBg,
   showBrandLogo,
+  nameplateRect,
   cardRef,
   isExportingPng,
   onDownloadPng,
@@ -31,9 +34,9 @@ export function RecipientView({
   const stageRef = useRef<HTMLDivElement>(null);
   const [scale, setScale] = useState(1);
 
-  const cardSize = getCardPreviewSize(
-    'global-summit',
-    true,
+  const cardSize = computeAdaptiveCardSize(
+    customBg.naturalWidth,
+    customBg.naturalHeight,
     customBg.cropLeftHalf
   );
 
@@ -98,6 +101,7 @@ export function RecipientView({
                 data={data}
                 customBg={customBg}
                 showBrandLogo={showBrandLogo}
+                nameplateRect={nameplateRect}
               />
             </div>
           </div>

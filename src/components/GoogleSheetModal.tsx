@@ -106,7 +106,7 @@ export function GoogleSheetModal({
         <div className="space-y-5 p-6">
           <div className="space-y-2 text-sm leading-relaxed text-[#333333]">
             <p className="font-semibold text-[#212529]">
-              Hướng dẫn kết nối nhanh (3 bước):
+              Hướng dẫn kết nối nhanh (cài đặt 1 lần — tự động chèn ảnh theo thứ tự):
             </p>
             <ol className="list-decimal space-y-1.5 pl-5 text-xs sm:text-sm">
               <li>
@@ -121,7 +121,10 @@ export function GoogleSheetModal({
                 <code className="rounded bg-[#fbf9f5] px-1.5 py-0.5 font-mono text-[#0056b3]">
                   doPost(e)
                 </code>{' '}
-                bên dưới vào trình soạn thảo rồi nhấn Lưu.
+                bên dưới vào trình soạn thảo rồi nhấn Lưu. Mã này tự động lưu
+                ảnh thiệp vào Drive và gắn trực tiếp vào cột{' '}
+                <strong className="text-[#212529]">Ảnh thiệp mời</strong> theo
+                đúng thứ tự chỉnh sửa trước xếp hàng đầu.
               </li>
               <li>
                 Chọn{' '}

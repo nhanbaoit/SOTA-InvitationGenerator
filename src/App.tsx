@@ -8,24 +8,44 @@ import { RecipientView } from './components/RecipientView';
 import { TopBar } from './components/TopBar';
 import type {
   CustomBackgroundState,
+  EditableCardSlot,
+  ExportQueueItem,
   InvitationData,
+  SlotKind,
   ToastState,
   ValidationErrors,
 } from './types/invitation';
 import { cropLeftHalfDataUrl, readFileAsDataUrl } from './utils/imageCrop';
+import { detectNameplateSlot } from './utils/imageDetect';
 import { exportSummitPhotoCardToPng } from './utils/imageExport';
 import {
   BUILTIN_SUMMIT_IMAGE_URL,
   DEFAULT_INVITATION,
+  NAMEPLATE_RECTS_STORAGE_KEY,
   SENDER_STORAGE_KEY,
   SHEETS_URL_STORAGE_KEY,
   buildPngFilename,
   buildZaloShareUrl,
+  clampNameplateRect,
   decodeShareParams,
   encodeShareUrl,
-  getCardPreviewSize,
+  getSummitNameplateRect,
+  toVietnameseSlug,
   validateInvitation,
+  type NameplateBoxRect,
 } from './utils/invitation';
+import {
+  clampSlotRect,
+  computeAdaptiveCardSize,
+  normalizeDetectedSlots,
+  pickContrastingTextColor,
+  prepareAnalysisImagePayload,
+  readImageDimensions,
+  sampleSingleSlotBgColor,
+  sampleSlotBackgroundColors,
+  shouldAutoCropLeftHalf,
+  type SlotRect,
+} from './utils/smartSlots';
 
 const INITIAL_CUSTOM_BG: CustomBackgroundState = {
   source: 'builtin-photo',
@@ -33,8 +53,38 @@ const INITIAL_CUSTOM_BG: CustomBackgroundState = {
   croppedDataUrl: null,
   cropLeftHalf: true,
   nameplateOnlyOnCustom: true,
+  multiSlotMode: false,
+  naturalWidth: 2048,
+  naturalHeight: 1447,
   fileName: null,
 };
+
+type RectSlotKey =
+  | 'builtin-portrait'
+  | 'builtin-landscape'
+  | 'custom-portrait'
+  | 'custom-landscape';
+
+type SavedRectsMap = Partial<Record<RectSlotKey, NameplateBoxRect>>;
+
+function getRectSlotKey(
+  source: CustomBackgroundState['source'],
+  cropLeftHalf: boolean
+): RectSlotKey {
+  const prefix = source === 'custom-upload' ? 'custom' : 'builtin';
+  return `${prefix}-${cropLeftHalf ? 'portrait' : 'landscape'}`;
+}
+
+function loadSavedRects(): SavedRectsMap {
+  try {
+    const raw = localStorage.getItem(NAMEPLATE_RECTS_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as SavedRectsMap;
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
 
 function loadInitialEditorData(
   initialRoute: ReturnType<typeof decodeShareParams>
@@ -85,6 +135,19 @@ export default function App() {
   const [showBrandLogo, setShowBrandLogo] = useState(
     initialRoute.showBrandLogo
   );
+  const [savedRects, setSavedRects] = useState<SavedRectsMap>(() =>
+    loadSavedRects()
+  );
+  const [recipientRectOverride, setRecipientRectOverride] =
+    useState<NameplateBoxRect | null>(initialRoute.nameplateRect);
+  const [isDetectingSlot, setIsDetectingSlot] = useState(false);
+
+  const [slots, setSlots] = useState<EditableCardSlot[]>([]);
+  const [selectedSlotId, setSelectedSlotId] = useState<string | null>(null);
+  const [isAnalyzingAi, setIsAnalyzingAi] = useState(false);
+  const [isDrawingMode, setIsDrawingMode] = useState(false);
+  const [drawTargetKind, setDrawTargetKind] =
+    useState<SlotKind>('recipientBlock');
 
   const [sheetsUrl, setSheetsUrl] = useState<string>(() => {
     try {
@@ -96,11 +159,45 @@ export default function App() {
   const [isSheetsModalOpen, setIsSheetsModalOpen] = useState(false);
 
   const [isExportingPng, setIsExportingPng] = useState(false);
+  const [isQueueingItem, setIsQueueingItem] = useState(false);
   const [isExportingSheet, setIsExportingSheet] = useState(false);
+  const [exportQueue, setExportQueue] = useState<ExportQueueItem[]>([]);
   const [toast, setToast] = useState<ToastState | null>(null);
 
   const cardRef = useRef<HTMLDivElement | null>(null);
   const toastTimerRef = useRef<number | null>(null);
+  const nextOrderRef = useRef(1);
+  const nextManualSlotRef = useRef(1);
+  const slotMutationVersionRef = useRef(0);
+
+  const rectSlotKey = getRectSlotKey(customBg.source, customBg.cropLeftHalf);
+  const activeNameplateRect = useMemo(() => {
+    if (isRecipientView && recipientRectOverride) {
+      return recipientRectOverride;
+    }
+    return (
+      savedRects[rectSlotKey] ?? getSummitNameplateRect(customBg.cropLeftHalf)
+    );
+  }, [
+    isRecipientView,
+    recipientRectOverride,
+    savedRects,
+    rectSlotKey,
+    customBg.cropLeftHalf,
+  ]);
+  const hasCustomRect = Boolean(savedRects[rectSlotKey]);
+
+  // Cancel draw-to-place mode on Escape
+  useEffect(() => {
+    if (!isDrawingMode) return;
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setIsDrawingMode(false);
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [isDrawingMode]);
 
   // Auto-save sender details for future sessions when in editor mode
   useEffect(() => {
@@ -118,6 +215,19 @@ export default function App() {
     }
   }, [isRecipientView, data.senderName, data.senderTitle]);
 
+  // Persist custom aligned nameplate rects across sessions
+  useEffect(() => {
+    if (isRecipientView) return;
+    try {
+      localStorage.setItem(
+        NAMEPLATE_RECTS_STORAGE_KEY,
+        JSON.stringify(savedRects)
+      );
+    } catch {
+      // Ignore storage errors
+    }
+  }, [isRecipientView, savedRects]);
+
   const showToast = useCallback((next: Omit<ToastState, 'id'>) => {
     if (toastTimerRef.current) {
       window.clearTimeout(toastTimerRef.current);
@@ -125,7 +235,7 @@ export default function App() {
     setToast({ ...next, id: Date.now() });
     toastTimerRef.current = window.setTimeout(() => {
       setToast(null);
-    }, 4800);
+    }, 5200);
   }, []);
 
   useEffect(() => {
@@ -162,6 +272,7 @@ export default function App() {
       const next = decodeShareParams(window.location.search);
       setIsRecipientView(next.isRecipientView);
       setShowBrandLogo(next.showBrandLogo);
+      setRecipientRectOverride(next.nameplateRect);
       setData(next.data);
       setErrors({});
     };
@@ -191,6 +302,355 @@ export default function App() {
     }));
   };
 
+  const handleFocusField = useCallback((fieldId: string) => {
+    window.requestAnimationFrame(() => {
+      const el = document.getElementById(fieldId);
+      if (!el) return;
+      const rect = el.getBoundingClientRect();
+      if (rect.top < 70 || rect.bottom > window.innerHeight - 20) {
+        el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }
+      el.focus({ preventScroll: true });
+      if (el instanceof HTMLInputElement) {
+        el.select();
+      }
+    });
+  }, []);
+
+  const handleUpdateNameplateRect = useCallback(
+    (nextRect: NameplateBoxRect) => {
+      const clamped = clampNameplateRect(nextRect);
+      setSavedRects((prev) => ({
+        ...prev,
+        [rectSlotKey]: clamped,
+      }));
+    },
+    [rectSlotKey]
+  );
+
+  const handleResetRectPosition = useCallback(() => {
+    setSavedRects((prev) => {
+      const next = { ...prev };
+      delete next[rectSlotKey];
+      return next;
+    });
+    showToast({
+      type: 'info',
+      message: 'Đã đặt lại khung bảng tên về vị trí chuẩn.',
+    });
+  }, [rectSlotKey, showToast]);
+
+  const handleAutoDetectSlot = useCallback(async () => {
+    const imgSrc = customBg.originalDataUrl || BUILTIN_SUMMIT_IMAGE_URL;
+    setIsDetectingSlot(true);
+    try {
+      const detected = await detectNameplateSlot(imgSrc, customBg.cropLeftHalf);
+      setSavedRects((prev) => ({
+        ...prev,
+        [rectSlotKey]: detected,
+      }));
+      showToast({
+        type: 'success',
+        message:
+          'Đã dò vùng trống sáng màu phù hợp. Bạn có thể kéo khung để tinh chỉnh thêm.',
+      });
+    } catch {
+      showToast({
+        type: 'error',
+        message: 'Không thể tự dò vùng trống trên ảnh này.',
+      });
+    } finally {
+      setIsDetectingSlot(false);
+    }
+  }, [customBg.originalDataUrl, customBg.cropLeftHalf, rectSlotKey, showToast]);
+
+  const runAiDetection = useCallback(
+    async (imageSrc: string, cropLeftHalf: boolean) => {
+      const requestVersion = slotMutationVersionRef.current;
+      setIsAnalyzingAi(true);
+      setIsDrawingMode(false);
+      try {
+        const payload = await prepareAnalysisImagePayload(imageSrc, cropLeftHalf);
+        const response = await fetch('/api/analyze-invitation', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+
+        const result = (await response.json()) as {
+          slots?: Array<Partial<EditableCardSlot>>;
+          busyFallback?: boolean;
+          error?: string;
+        };
+
+        if (!response.ok) {
+          throw new Error(
+            result.error || 'Không thể phân tích các thành phần trên thiệp.'
+          );
+        }
+
+        if (result.busyFallback) {
+          if (slotMutationVersionRef.current !== requestVersion) return;
+          const fallbackRect = await detectNameplateSlot(imageSrc, cropLeftHalf);
+          const bgColor = await sampleSingleSlotBgColor(
+            imageSrc,
+            cropLeftHalf,
+            fallbackRect
+          );
+          if (slotMutationVersionRef.current !== requestVersion) return;
+          const fallbackSlot: EditableCardSlot = {
+            id: `auto-fallback-${Date.now()}`,
+            kind: 'recipientBlock',
+            label: 'Khung người nhận',
+            text: '',
+            bindToForm: true,
+            ...clampSlotRect(fallbackRect),
+            fontStyle: 'serif',
+            fontWeight: 'bold',
+            uppercase: false,
+            align: 'center',
+            textColor: pickContrastingTextColor(bgColor),
+            maskBgColor: bgColor,
+            maskShape: 'rect',
+            styleVariant: 'paper-mask',
+            coverOriginal: true,
+          };
+          setSlots([fallbackSlot]);
+          setSelectedSlotId(fallbackSlot.id);
+          showToast({
+            type: 'info',
+            message:
+              'AI đang quá tải tạm thời — đã tự đặt khung tên tại vùng sáng. Bạn có thể bấm "Khoanh vùng trên thiệp" để kéo chọn chính xác.',
+          });
+          return;
+        }
+
+        const normalized = normalizeDetectedSlots(result.slots ?? []);
+        const bgColors = await sampleSlotBackgroundColors(
+          imageSrc,
+          cropLeftHalf,
+          normalized
+        );
+
+        if (slotMutationVersionRef.current !== requestVersion) return;
+
+        const enriched = normalized.map((slot, idx) => ({
+          ...slot,
+          maskBgColor: bgColors[idx] ?? slot.maskBgColor,
+          textColor:
+            slot.styleVariant === 'summit-peach' ? '#960000' : slot.textColor,
+        }));
+
+        setSlots(enriched);
+        setSelectedSlotId(enriched[0]?.id ?? null);
+
+        if (enriched.length > 0) {
+          showToast({
+            type: 'success',
+            message: `AI đã tìm thấy ${enriched.length} khung thông tin. Nhấp để sửa hoặc dùng "Khoanh vùng trên thiệp" để đặt lại chính xác.`,
+          });
+        } else {
+          showToast({
+            type: 'info',
+            message:
+              'Chưa nhận diện được khung in sẵn. Hãy bấm "Khoanh vùng trên thiệp" rồi kéo chuột chọn ngay vị trí đặt tên.',
+          });
+        }
+      } catch (err) {
+        const msg =
+          err instanceof Error
+            ? err.message
+            : 'Không thể phân tích ảnh thiệp bằng AI.';
+        showToast({ type: 'error', message: msg });
+      } finally {
+        setIsAnalyzingAi(false);
+      }
+    },
+    [showToast]
+  );
+
+  const handleUpdateSlot = useCallback(
+    (id: string, patch: Partial<EditableCardSlot>) => {
+      setSlots((prev) =>
+        prev.map((slot) => (slot.id === id ? { ...slot, ...patch } : slot))
+      );
+    },
+    []
+  );
+
+  const handleUpdateSlotRect = useCallback(
+    (id: string, nextRect: SlotRect) => {
+      const clamped = clampSlotRect(nextRect);
+      setSlots((prev) =>
+        prev.map((slot) => (slot.id === id ? { ...slot, ...clamped } : slot))
+      );
+    },
+    []
+  );
+
+  const handleResampleSlotBg = useCallback(
+    async (id: string) => {
+      const target = slots.find((s) => s.id === id);
+      if (!target) return;
+      const imgSrc = customBg.originalDataUrl || BUILTIN_SUMMIT_IMAGE_URL;
+      try {
+        const bgHex = await sampleSingleSlotBgColor(
+          imgSrc,
+          customBg.cropLeftHalf,
+          target
+        );
+        handleUpdateSlot(id, {
+          maskBgColor: bgHex,
+          coverOriginal: true,
+          styleVariant: 'paper-mask',
+        });
+      } catch {
+        showToast({
+          type: 'error',
+          message: 'Không thể hút màu nền tại vị trí này.',
+        });
+      }
+    },
+    [slots, customBg.originalDataUrl, customBg.cropLeftHalf, handleUpdateSlot, showToast]
+  );
+
+  const handleAddRoleSlot = useCallback(
+    async (role: 'recipientBlock' | 'senderBlock') => {
+      slotMutationVersionRef.current += 1;
+      setIsDrawingMode(false);
+      const num = nextManualSlotRef.current;
+      nextManualSlotRef.current += 1;
+      const defaultRect: SlotRect = clampSlotRect(
+        role === 'recipientBlock'
+          ? { topPct: 54, leftPct: 12, widthPct: 76, heightPct: 12 }
+          : { topPct: 82, leftPct: 18, widthPct: 64, heightPct: 9 }
+      );
+      const imgSrc = customBg.originalDataUrl || BUILTIN_SUMMIT_IMAGE_URL;
+      let bgColor = '#fdf8f2';
+      try {
+        bgColor = await sampleSingleSlotBgColor(
+          imgSrc,
+          customBg.cropLeftHalf,
+          defaultRect
+        );
+      } catch {
+        bgColor = '#fdf8f2';
+      }
+
+      const newSlot: EditableCardSlot = {
+        id: `manual-${role}-${Date.now()}-${num}`,
+        kind: role,
+        label:
+          role === 'recipientBlock' ? 'Khung người nhận' : 'Khung người gửi',
+        text: '',
+        bindToForm: true,
+        ...defaultRect,
+        fontStyle: 'serif',
+        fontWeight: 'bold',
+        uppercase: false,
+        align: 'center',
+        textColor: pickContrastingTextColor(bgColor),
+        maskBgColor: bgColor,
+        maskShape: 'rect',
+        styleVariant: 'paper-mask',
+        coverOriginal: true,
+      };
+
+      setSlots((prev) => [...prev, newSlot]);
+      setSelectedSlotId(newSlot.id);
+      handleFocusField(role === 'recipientBlock' ? 'recipientName' : 'senderName');
+    },
+    [customBg.originalDataUrl, customBg.cropLeftHalf, handleFocusField]
+  );
+
+  const handleToggleDrawingMode = useCallback(() => {
+    setIsDrawingMode((prev) => {
+      const next = !prev;
+      if (next) {
+        const hasRecipient = slots.some((s) => s.kind === 'recipientBlock');
+        setDrawTargetKind(hasRecipient ? 'custom' : 'recipientBlock');
+      }
+      return next;
+    });
+  }, [slots]);
+
+  const handleFinishDrawRect = useCallback(
+    async (rawRect: SlotRect) => {
+      slotMutationVersionRef.current += 1;
+      const clamped = clampSlotRect(rawRect);
+      setIsDrawingMode(false);
+      const imgSrc = customBg.originalDataUrl || BUILTIN_SUMMIT_IMAGE_URL;
+      let bgColor = '#fdf8f2';
+      try {
+        bgColor = await sampleSingleSlotBgColor(
+          imgSrc,
+          customBg.cropLeftHalf,
+          clamped
+        );
+      } catch {
+        bgColor = '#fdf8f2';
+      }
+
+      const num = nextManualSlotRef.current;
+      nextManualSlotRef.current += 1;
+      const targetKind = drawTargetKind;
+      const label =
+        targetKind === 'recipientBlock'
+          ? 'Khung người nhận'
+          : targetKind === 'senderBlock'
+            ? 'Khung người gửi'
+            : `Chữ tùy chỉnh #${num}`;
+
+      const newSlot: EditableCardSlot = {
+        id: `drawn-${targetKind}-${Date.now()}-${num}`,
+        kind: targetKind,
+        label,
+        text: '',
+        bindToForm: targetKind !== 'custom',
+        ...clamped,
+        fontStyle: 'serif',
+        fontWeight: 'bold',
+        uppercase: false,
+        align: 'center',
+        textColor: pickContrastingTextColor(bgColor),
+        maskBgColor: bgColor,
+        maskShape: 'rect',
+        styleVariant: 'paper-mask',
+        coverOriginal: true,
+      };
+      setSlots((prev) => [...prev, newSlot]);
+      setSelectedSlotId(newSlot.id);
+
+      if (targetKind === 'custom') {
+        handleFocusField('inline-custom-slot-input');
+        showToast({
+          type: 'success',
+          message:
+            'Đã tạo khung sửa chữ tại vùng vừa khoanh. Nhập nội dung mới ở ô ngay dưới thiệp.',
+        });
+      } else if (targetKind === 'senderBlock') {
+        handleFocusField('senderName');
+        showToast({
+          type: 'success',
+          message: 'Đã thêm khung Người gửi ngay tại vùng bạn vừa khoanh.',
+        });
+      } else {
+        handleFocusField('recipientName');
+        showToast({
+          type: 'success',
+          message: 'Đã thêm khung Người nhận ngay tại vùng bạn vừa khoanh.',
+        });
+      }
+    },
+    [
+      customBg.originalDataUrl,
+      customBg.cropLeftHalf,
+      drawTargetKind,
+      handleFocusField,
+      showToast,
+    ]
+  );
+
   const runFullValidation = (): boolean => {
     const nextErrors = validateInvitation(data);
     setErrors(nextErrors);
@@ -207,6 +667,10 @@ export default function App() {
   const handleReset = () => {
     setData({ ...DEFAULT_INVITATION });
     setErrors({});
+    setSavedRects({});
+    setSlots([]);
+    setSelectedSlotId(null);
+    setIsDrawingMode(false);
     cropLeftHalfDataUrl(BUILTIN_SUMMIT_IMAGE_URL)
       .then((cropped) => {
         setCustomBg({ ...INITIAL_CUSTOM_BG, croppedDataUrl: cropped });
@@ -216,47 +680,52 @@ export default function App() {
       });
     showToast({
       type: 'info',
-      message: 'Đã khôi phục nội dung và ảnh thiệp mặc định.',
+      message: 'Đã khôi phục nội dung, vị trí khung và ảnh thiệp mặc định.',
     });
   };
 
   const handleUseBuiltinPhoto = () => {
+    setSlots([]);
+    setSelectedSlotId(null);
+    setIsDrawingMode(false);
     cropLeftHalfDataUrl(BUILTIN_SUMMIT_IMAGE_URL)
       .then((cropped) => {
-        setCustomBg((prev) => ({
-          ...prev,
-          source: 'builtin-photo',
-          originalDataUrl: BUILTIN_SUMMIT_IMAGE_URL,
+        setCustomBg({
+          ...INITIAL_CUSTOM_BG,
           croppedDataUrl: cropped,
-          fileName: null,
-        }));
+        });
       })
       .catch(() => {
-        setCustomBg((prev) => ({
-          ...prev,
-          source: 'builtin-photo',
-          originalDataUrl: BUILTIN_SUMMIT_IMAGE_URL,
-          croppedDataUrl: null,
-          fileName: null,
-        }));
+        setCustomBg({ ...INITIAL_CUSTOM_BG });
       });
   };
 
   const handleUploadCustomBg = async (file: File) => {
     try {
       const originalDataUrl = await readFileAsDataUrl(file);
-      const croppedDataUrl = await cropLeftHalfDataUrl(originalDataUrl);
-      setCustomBg((prev) => ({
-        ...prev,
+      const dims = await readImageDimensions(originalDataUrl);
+      const autoCrop = shouldAutoCropLeftHalf(dims.width, dims.height);
+      const croppedDataUrl = autoCrop
+        ? await cropLeftHalfDataUrl(originalDataUrl)
+        : null;
+
+      setCustomBg({
         source: 'custom-upload',
         originalDataUrl,
         croppedDataUrl,
+        cropLeftHalf: autoCrop,
+        nameplateOnlyOnCustom: true,
+        multiSlotMode: true,
+        naturalWidth: dims.width,
+        naturalHeight: dims.height,
         fileName: file.name,
-      }));
-      showToast({
-        type: 'success',
-        message: 'Đã tải lên ảnh nền độ nét cao cho mẫu Global Business Summit.',
       });
+      setSlots([]);
+      setSelectedSlotId(null);
+      setIsDrawingMode(false);
+      slotMutationVersionRef.current += 1;
+
+      await runAiDetection(originalDataUrl, autoCrop);
     } catch {
       showToast({
         type: 'error',
@@ -265,49 +734,116 @@ export default function App() {
     }
   };
 
+  const handleToggleCropLeftHalf = async (checked: boolean) => {
+    const imgSrc = customBg.originalDataUrl || BUILTIN_SUMMIT_IMAGE_URL;
+    let croppedDataUrl = customBg.croppedDataUrl;
+    if (checked && !croppedDataUrl) {
+      try {
+        croppedDataUrl = await cropLeftHalfDataUrl(imgSrc);
+      } catch {
+        croppedDataUrl = null;
+      }
+    }
+    setCustomBg((prev) => ({
+      ...prev,
+      cropLeftHalf: checked,
+      croppedDataUrl,
+    }));
+  };
+
+  const handleSetOverlayMode = (
+    mode: 'single-nameplate' | 'multi-slot' | 'full-card'
+  ) => {
+    setIsDrawingMode(false);
+    setCustomBg((prev) => ({
+      ...prev,
+      multiSlotMode: mode === 'multi-slot',
+      nameplateOnlyOnCustom: mode === 'single-nameplate',
+    }));
+    if (mode === 'multi-slot' && slots.length === 0 && !isAnalyzingAi) {
+      const imgSrc = customBg.originalDataUrl || BUILTIN_SUMMIT_IMAGE_URL;
+      void runAiDetection(imgSrc, customBg.cropLeftHalf);
+    }
+  };
+
+  const renderCardPng = async (
+    cardData: InvitationData,
+    cardRect: NameplateBoxRect,
+    cardSlots: EditableCardSlot[],
+    forSheet = false
+  ): Promise<string> => {
+    if (customBg.nameplateOnlyOnCustom || customBg.multiSlotMode) {
+      return exportSummitPhotoCardToPng({
+        imageUrl: customBg.originalDataUrl || BUILTIN_SUMMIT_IMAGE_URL,
+        cropLeftHalf: customBg.cropLeftHalf,
+        data: cardData,
+        nameplateRect: cardRect,
+        multiSlotMode: customBg.multiSlotMode,
+        slots: cardSlots,
+        targetWidth: forSheet ? 480 : undefined,
+        mimeType: forSheet ? 'image/jpeg' : 'image/png',
+        quality: forSheet ? 0.88 : 0.95,
+      });
+    }
+
+    if (!cardRef.current) {
+      throw new Error('Không tìm thấy vùng thiệp để xuất ảnh.');
+    }
+    const size = computeAdaptiveCardSize(
+      customBg.naturalWidth,
+      customBg.naturalHeight,
+      customBg.cropLeftHalf
+    );
+    return toPng(cardRef.current, {
+      pixelRatio: forSheet ? 1 : 3,
+      cacheBust: true,
+      width: size.width,
+      height: size.height,
+      style: {
+        transform: 'none',
+        margin: '0',
+      },
+    });
+  };
+
+  const resolveQueueItemDisplayData = (
+    baseData: InvitationData,
+    cardSlots: EditableCardSlot[]
+  ): InvitationData => {
+    if (!customBg.multiSlotMode || cardSlots.length === 0) {
+      return baseData;
+    }
+    const next = { ...baseData };
+    for (const slot of cardSlots) {
+      if (slot.bindToForm || !slot.text.trim()) continue;
+      if (slot.kind === 'recipientBlock') next.recipientName = slot.text.trim();
+      else if (slot.kind === 'senderBlock') next.senderName = slot.text.trim();
+    }
+    return next;
+  };
+
   const handleDownloadPng = async () => {
     if (!isRecipientView && !runFullValidation()) {
       return;
     }
 
+    const effectiveData = resolveQueueItemDisplayData(data, slots);
     setIsExportingPng(true);
     try {
-      const useNativeCanvasExport = customBg.nameplateOnlyOnCustom;
-
-      let dataUrl: string;
-      if (useNativeCanvasExport) {
-        dataUrl = await exportSummitPhotoCardToPng({
-          imageUrl: customBg.originalDataUrl || BUILTIN_SUMMIT_IMAGE_URL,
-          cropLeftHalf: customBg.cropLeftHalf,
-          data,
-        });
-      } else {
-        if (!cardRef.current) return;
-        const size = getCardPreviewSize(
-          'global-summit',
-          true,
-          customBg.cropLeftHalf
-        );
-        dataUrl = await toPng(cardRef.current, {
-          pixelRatio: 3,
-          cacheBust: true,
-          width: size.width,
-          height: size.height,
-          style: {
-            transform: 'none',
-            margin: '0',
-          },
-        });
-      }
-
+      const dataUrl = await renderCardPng(
+        effectiveData,
+        activeNameplateRect,
+        slots,
+        false
+      );
       const link = document.createElement('a');
-      link.download = buildPngFilename(data);
+      link.download = buildPngFilename(effectiveData);
       link.href = dataUrl;
       link.click();
 
       showToast({
         type: 'success',
-        message: `Đã tải xuống ${buildPngFilename(data)} độ nét cao.`,
+        message: `Đã tải xuống ${buildPngFilename(effectiveData)} độ nét cao.`,
       });
     } catch {
       showToast({
@@ -319,9 +855,75 @@ export default function App() {
     }
   };
 
-  const handleExportSheet = async () => {
+  const handleAddToQueue = async () => {
     if (!runFullValidation()) return;
 
+    const effectiveData = resolveQueueItemDisplayData(data, slots);
+    setIsQueueingItem(true);
+    try {
+      const imageDataUrl = await renderCardPng(
+        effectiveData,
+        activeNameplateRect,
+        slots,
+        true
+      );
+      const order = nextOrderRef.current;
+      nextOrderRef.current += 1;
+
+      const item: ExportQueueItem = {
+        id: `${Date.now()}-${order}`,
+        order,
+        createdAt: new Date().toISOString(),
+        data: effectiveData,
+        nameplateRect: { ...activeNameplateRect },
+        slotsSnapshot: customBg.multiSlotMode
+          ? slots.map((s) => ({ ...s }))
+          : undefined,
+        imageDataUrl,
+        status: 'pending',
+      };
+
+      setExportQueue((prev) => [...prev, item]);
+      showToast({
+        type: 'success',
+        message: `Đã thêm thiệp #${order} vào danh sách theo đúng thứ tự xuất.`,
+      });
+    } catch {
+      showToast({
+        type: 'error',
+        message: 'Không thể tạo ảnh thiệp để lưu vào danh sách.',
+      });
+    } finally {
+      setIsQueueingItem(false);
+    }
+  };
+
+  const handleDownloadQueueItemPng = async (item: ExportQueueItem) => {
+    setIsExportingPng(true);
+    try {
+      const dataUrl = await exportSummitPhotoCardToPng({
+        imageUrl: customBg.originalDataUrl || BUILTIN_SUMMIT_IMAGE_URL,
+        cropLeftHalf: customBg.cropLeftHalf,
+        data: item.data,
+        nameplateRect: item.nameplateRect,
+        multiSlotMode: Boolean(item.slotsSnapshot),
+        slots: item.slotsSnapshot,
+      });
+      const link = document.createElement('a');
+      link.download = buildPngFilename(item.data);
+      link.href = dataUrl;
+      link.click();
+    } catch {
+      showToast({
+        type: 'error',
+        message: 'Không thể tải ảnh độ nét cao cho mục này.',
+      });
+    } finally {
+      setIsExportingPng(false);
+    }
+  };
+
+  const handleExportSheet = async () => {
     if (!sheetsUrl) {
       setIsSheetsModalOpen(true);
       showToast({
@@ -331,24 +933,87 @@ export default function App() {
       return;
     }
 
-    setIsExportingSheet(true);
+    const pendingItems = [...exportQueue]
+      .filter((item) => item.status === 'pending')
+      .sort((a, b) => a.order - b.order);
+
+    let itemsToExport = pendingItems;
+
+    if (itemsToExport.length === 0) {
+      if (!runFullValidation()) return;
+      const effectiveData = resolveQueueItemDisplayData(data, slots);
+      setIsExportingSheet(true);
+      try {
+        const imageDataUrl = await renderCardPng(
+          effectiveData,
+          activeNameplateRect,
+          slots,
+          true
+        );
+        const order = nextOrderRef.current;
+        nextOrderRef.current += 1;
+        const singleItem: ExportQueueItem = {
+          id: `${Date.now()}-${order}`,
+          order,
+          createdAt: new Date().toISOString(),
+          data: effectiveData,
+          nameplateRect: { ...activeNameplateRect },
+          slotsSnapshot: customBg.multiSlotMode
+            ? slots.map((s) => ({ ...s }))
+            : undefined,
+          imageDataUrl,
+          status: 'pending',
+        };
+        setExportQueue((prev) => [...prev, singleItem]);
+        itemsToExport = [singleItem];
+      } catch {
+        setIsExportingSheet(false);
+        showToast({
+          type: 'error',
+          message: 'Không thể tạo ảnh thiệp mời để gửi lên Google Sheet.',
+        });
+        return;
+      }
+    } else {
+      setIsExportingSheet(true);
+    }
+
     try {
-      await fetch(sheetsUrl, {
-        method: 'POST',
-        mode: 'no-cors',
-        headers: {
-          'Content-Type': 'text/plain;charset=utf-8',
-        },
-        body: JSON.stringify({
-          templateId: 'global-summit',
-          templateName: 'Global Business Summit',
-          ...data,
-        }),
-      });
+      for (const item of itemsToExport) {
+        const mimeType = item.imageDataUrl.startsWith('data:image/png')
+          ? 'image/png'
+          : 'image/jpeg';
+        const slug = toVietnameseSlug(item.data.recipientName || 'khach-moi');
+
+        await fetch(sheetsUrl, {
+          method: 'POST',
+          mode: 'no-cors',
+          headers: {
+            'Content-Type': 'text/plain;charset=utf-8',
+          },
+          body: JSON.stringify({
+            stackOrder: item.order,
+            createdAt: item.createdAt,
+            imageBase64: item.imageDataUrl,
+            imageMimeType: mimeType,
+            imageFilename: `${String(item.order).padStart(2, '0')}-${slug}`,
+            templateId: 'global-summit',
+            templateName: customBg.fileName || 'Global Business Summit',
+            ...item.data,
+          }),
+        });
+
+        setExportQueue((prev) =>
+          prev.map((q) => (q.id === item.id ? { ...q, status: 'exported' } : q))
+        );
+      }
 
       showToast({
         type: 'success',
-        message: 'Đã gửi dữ liệu thiệp mời tới Google Sheet thành công.',
+        message:
+          itemsToExport.length > 1
+            ? `Đã xuất ${itemsToExport.length} thiệp kèm ảnh lên Google Sheet theo đúng thứ tự.`
+            : 'Đã xuất thiệp mời kèm ảnh lên Google Sheet thành công.',
       });
     } catch {
       showToast({
@@ -364,12 +1029,14 @@ export default function App() {
   const handleShareZalo = async () => {
     if (!runFullValidation()) return;
 
+    const effectiveData = resolveQueueItemDisplayData(data, slots);
     const shareUrl = encodeShareUrl(
       window.location.origin,
       window.location.pathname,
-      data,
+      effectiveData,
       'global-summit',
-      showBrandLogo
+      showBrandLogo,
+      hasCustomRect ? activeNameplateRect : null
     );
     const zaloUrl = buildZaloShareUrl(shareUrl);
 
@@ -429,6 +1096,7 @@ export default function App() {
     const cleanUrl = `${window.location.origin}${window.location.pathname}`;
     window.history.pushState({}, '', cleanUrl);
     setIsRecipientView(false);
+    setRecipientRectOverride(null);
     setData({ ...DEFAULT_INVITATION });
     setErrors({});
     handleUseBuiltinPhoto();
@@ -442,6 +1110,7 @@ export default function App() {
           data={data}
           customBg={customBg}
           showBrandLogo={showBrandLogo}
+          nameplateRect={activeNameplateRect}
           cardRef={cardRef}
           isExportingPng={isExportingPng}
           onDownloadPng={handleDownloadPng}
@@ -466,27 +1135,74 @@ export default function App() {
               onToggleBrandLogo={setShowBrandLogo}
               onUploadCustomBg={handleUploadCustomBg}
               onUseBuiltinPhoto={handleUseBuiltinPhoto}
-              onToggleCropLeftHalf={(checked) =>
-                setCustomBg((prev) => ({ ...prev, cropLeftHalf: checked }))
+              onToggleCropLeftHalf={handleToggleCropLeftHalf}
+              onSetOverlayMode={handleSetOverlayMode}
+              isDetectingSlot={isDetectingSlot}
+              isAnalyzingAi={isAnalyzingAi}
+              isDrawingMode={isDrawingMode}
+              drawTargetKind={drawTargetKind}
+              hasCustomRect={hasCustomRect}
+              onAutoDetectSlot={handleAutoDetectSlot}
+              onResetRectPosition={handleResetRectPosition}
+              onToggleDrawingMode={handleToggleDrawingMode}
+              onChangeDrawTargetKind={setDrawTargetKind}
+              slots={slots}
+              selectedSlotId={selectedSlotId}
+              onSelectSlot={setSelectedSlotId}
+              onUpdateSlot={handleUpdateSlot}
+              onDeleteSlot={(id) => {
+                setSlots((prev) => prev.filter((s) => s.id !== id));
+                if (selectedSlotId === id) setSelectedSlotId(null);
+              }}
+              onAddRecipientSlot={() => handleAddRoleSlot('recipientBlock')}
+              onAddSenderSlot={() => handleAddRoleSlot('senderBlock')}
+              onAnalyzeWithAi={() =>
+                runAiDetection(
+                  customBg.originalDataUrl || BUILTIN_SUMMIT_IMAGE_URL,
+                  customBg.cropLeftHalf
+                )
               }
-              onToggleNameplateOnly={(checked) =>
-                setCustomBg((prev) => ({
-                  ...prev,
-                  nameplateOnlyOnCustom: checked,
-                }))
-              }
+              onResampleSlotBg={handleResampleSlotBg}
             />
 
             <PreviewStage
               data={data}
               customBg={customBg}
               showBrandLogo={showBrandLogo}
+              nameplateRect={activeNameplateRect}
+              slots={slots}
+              selectedSlotId={selectedSlotId}
+              isDrawingMode={isDrawingMode}
+              drawTargetKind={drawTargetKind}
               cardRef={cardRef}
               isExportingPng={isExportingPng}
               isExportingSheet={isExportingSheet}
+              isQueueingItem={isQueueingItem}
+              exportQueue={exportQueue}
               onDownloadPng={handleDownloadPng}
+              onAddToQueue={handleAddToQueue}
               onExportSheet={handleExportSheet}
               onShareZalo={handleShareZalo}
+              onUpdateNameplateRect={handleUpdateNameplateRect}
+              onUpdateSlotRect={handleUpdateSlotRect}
+              onUpdateSlot={handleUpdateSlot}
+              onDeleteSlot={(id) => {
+                setSlots((prev) => prev.filter((s) => s.id !== id));
+                if (selectedSlotId === id) setSelectedSlotId(null);
+              }}
+              onSelectSlot={setSelectedSlotId}
+              onFocusField={handleFocusField}
+              onChangeDrawTargetKind={setDrawTargetKind}
+              onFinishDrawRect={handleFinishDrawRect}
+              onCancelDrawMode={() => setIsDrawingMode(false)}
+              onDownloadQueueItemPng={handleDownloadQueueItemPng}
+              onRemoveQueueItem={(id) =>
+                setExportQueue((prev) => prev.filter((item) => item.id !== id))
+              }
+              onClearQueue={() => {
+                setExportQueue([]);
+                nextOrderRef.current = 1;
+              }}
             />
           </div>
 
