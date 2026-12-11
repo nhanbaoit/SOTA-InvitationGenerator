@@ -20,10 +20,7 @@ import type {
   SlotStyleVariant,
   ValidationErrors,
 } from '../types/invitation';
-import {
-  HONORIFIC_PRESETS,
-  SENDER_TITLE_PRESETS,
-} from '../utils/invitation';
+import { HONORIFIC_PRESETS } from '../utils/invitation';
 import { computeNativeExportSize } from '../utils/smartSlots';
 
 interface EditorPanelProps {
@@ -762,71 +759,6 @@ export function EditorPanel({
           <div className="h-px w-full bg-[rgba(47,40,29,0.12)]" />
 
           {/* Sender */}
-          <fieldset className="space-y-3.5">
-            <legend className="w-full pb-1">
-              <StepHeading
-                step={2}
-                title="Người gửi lời mời"
-                hint="Tự lưu cho lần sau"
-              />
-            </legend>
-
-            <div className="space-y-2">
-              <span className="block text-xs font-medium text-[#333333]">
-                Chức danh người mời
-              </span>
-              <div
-                className="flex flex-wrap gap-1.5"
-                role="group"
-                aria-label="Chọn chức danh người mời"
-              >
-                {SENDER_TITLE_PRESETS.map((preset) => {
-                  const targetValue =
-                    preset === 'Không kèm chức danh' ? '' : preset;
-                  const active =
-                    preset === 'Không kèm chức danh'
-                      ? data.senderTitle.trim() === ''
-                      : data.senderTitle === preset;
-                  return (
-                    <button
-                      key={preset}
-                      type="button"
-                      aria-pressed={active}
-                      onClick={() =>
-                        onFieldChange('senderTitle', targetValue)
-                      }
-                      className={`min-h-[34px] rounded-[8px] border px-3 py-1.5 text-xs font-medium transition-all duration-200 ${
-                        active
-                          ? 'border-[#000000] bg-[#000000] text-[#ffffff] shadow-[var(--sota-shadow-3)]'
-                          : 'border-[rgba(47,40,29,0.16)] bg-[#fbf9f5] text-[#333333] hover:border-[#212529] hover:text-[#212529]'
-                      }`}
-                    >
-                      {preset}
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-
-            <TextField
-              id="senderName"
-              label="Tên người gửi"
-              value={data.senderName}
-              placeholder="Ví dụ: Lê Thảo Vy"
-              required
-              error={errors.senderName}
-              onChange={(value) => onFieldChange('senderName', value)}
-              onBlur={() => onFieldBlur('senderName')}
-            />
-            <TextField
-              id="senderTitle"
-              label="Chức danh người gửi"
-              value={data.senderTitle}
-              placeholder="Ví dụ: Chủ tịch Hội đồng Quản trị"
-              onChange={(value) => onFieldChange('senderTitle', value)}
-              onBlur={() => onFieldBlur('senderTitle')}
-            />
-          </fieldset>
         </form>
       </div>
     </aside>

@@ -15,6 +15,15 @@ import type {
   ToastState,
   ValidationErrors,
 } from './types/invitation';
+import {
+  clearGoogleSheetConnection,
+  ensureUserSpreadsheet,
+  exportItemsToUserGoogleSheet,
+  getSavedGoogleSheetConnection,
+  isGoogleOAuthConfigured,
+  requestGoogleAccessToken,
+  type SavedGoogleSheetConnection,
+} from './utils/googleSheetsOAuth';
 import { cropLeftHalfDataUrl, readFileAsDataUrl } from './utils/imageCrop';
 import { detectNameplateSlot } from './utils/imageDetect';
 import { exportSummitPhotoCardToPng } from './utils/imageExport';
@@ -156,6 +165,12 @@ export default function App() {
       return '';
     }
   });
+  const oauthConfigured = isGoogleOAuthConfigured();
+  const [oauthConnection, setOauthConnection] =
+    useState<SavedGoogleSheetConnection | null>(() =>
+      getSavedGoogleSheetConnection()
+    );
+  const [isConnectingOAuth, setIsConnectingOAuth] = useState(false);
   const [isSheetsModalOpen, setIsSheetsModalOpen] = useState(false);
 
   const [isExportingPng, setIsExportingPng] = useState(false);
@@ -377,15 +392,26 @@ export default function App() {
           body: JSON.stringify(payload),
         });
 
-        const result = (await response.json()) as {
+        const rawText = await response.text();
+        let result: {
           slots?: Array<Partial<EditableCardSlot>>;
           busyFallback?: boolean;
           error?: string;
-        };
+        } = {};
+        if (rawText) {
+          try {
+            result = JSON.parse(rawText);
+          } catch {
+            // Non-JSON response (e.g. dev server without backend API)
+          }
+        }
 
         if (!response.ok) {
           throw new Error(
-            result.error || 'Không thể phân tích các thành phần trên thiệp.'
+            result.error ||
+              (response.status === 404
+                ? 'Không tìm thấy API /api/analyze-invitation (hãy chạy server bằng `npm run dev` với tsx server.ts).'
+                : `Không thể phân tích các thành phần trên thiệp (HTTP ${response.status}).`)
           );
         }
 
@@ -780,9 +806,9 @@ export default function App() {
         nameplateRect: cardRect,
         multiSlotMode: customBg.multiSlotMode,
         slots: cardSlots,
-        targetWidth: forSheet ? 480 : undefined,
-        mimeType: forSheet ? 'image/jpeg' : 'image/png',
-        quality: forSheet ? 0.88 : 0.95,
+        targetWidth: undefined,
+        mimeType: 'image/png',
+        quality: 0.95,
       });
     }
 
@@ -795,7 +821,7 @@ export default function App() {
       customBg.cropLeftHalf
     );
     return toPng(cardRef.current, {
-      pixelRatio: forSheet ? 1 : 3,
+      pixelRatio: forSheet ? 2 : 3,
       cacheBust: true,
       width: size.width,
       height: size.height,
@@ -924,11 +950,13 @@ export default function App() {
   };
 
   const handleExportSheet = async () => {
-    if (!sheetsUrl) {
+    const useOAuth = Boolean(oauthConnection) || (oauthConfigured && !sheetsUrl);
+
+    if (!useOAuth && !sheetsUrl) {
       setIsSheetsModalOpen(true);
       showToast({
         type: 'info',
-        message: 'Vui lòng cấu hình URL Google Apps Script trước khi xuất.',
+        message: 'Vui lòng kết nối Google Sheet cá nhân trước khi xuất.',
       });
       return;
     }
@@ -979,6 +1007,30 @@ export default function App() {
     }
 
     try {
+      if (useOAuth) {
+        const connection = await exportItemsToUserGoogleSheet(
+          itemsToExport,
+          (exportedId) => {
+            setExportQueue((prev) =>
+              prev.map((q) =>
+                q.id === exportedId ? { ...q, status: 'exported' } : q
+              )
+            );
+          }
+        );
+        setOauthConnection(connection);
+        showToast({
+          type: 'success',
+          message:
+            itemsToExport.length > 1
+              ? `Đã xuất ${itemsToExport.length} thiệp kèm ảnh vào Google Sheet của bạn.`
+              : 'Đã xuất thiệp mời kèm ảnh vào Google Sheet của bạn.',
+          actionLabel: 'Mở Google Sheet',
+          actionHref: connection.spreadsheetUrl,
+        });
+        return;
+      }
+
       for (const item of itemsToExport) {
         const mimeType = item.imageDataUrl.startsWith('data:image/png')
           ? 'image/png'
@@ -1015,11 +1067,14 @@ export default function App() {
             ? `Đã xuất ${itemsToExport.length} thiệp kèm ảnh lên Google Sheet theo đúng thứ tự.`
             : 'Đã xuất thiệp mời kèm ảnh lên Google Sheet thành công.',
       });
-    } catch {
+    } catch (err) {
+      const msg =
+        err instanceof Error && err.message
+          ? err.message
+          : 'Không thể kết nối tới Google Sheet. Vui lòng thử lại.';
       showToast({
         type: 'error',
-        message:
-          'Không thể kết nối tới Google Apps Script. Vui lòng kiểm tra lại URL.',
+        message: msg,
       });
     } finally {
       setIsExportingSheet(false);
@@ -1061,6 +1116,41 @@ export default function App() {
         : 'Đã tạo liên kết chia sẻ Zalo cho thiệp mời.',
       actionLabel: 'Mở Zalo',
       actionHref: zaloUrl,
+    });
+  };
+
+  const handleConnectGoogleOAuth = async () => {
+    setIsConnectingOAuth(true);
+    try {
+      const accessToken = await requestGoogleAccessToken('consent');
+      const connection = await ensureUserSpreadsheet(accessToken);
+      setOauthConnection(connection);
+      setIsSheetsModalOpen(false);
+      showToast({
+        type: 'success',
+        message: `Đã tạo và kết nối Google Sheet "${connection.spreadsheetTitle}".`,
+        actionLabel: 'Mở Google Sheet',
+        actionHref: connection.spreadsheetUrl,
+      });
+    } catch (err) {
+      showToast({
+        type: 'error',
+        message:
+          err instanceof Error && err.message
+            ? err.message
+            : 'Không thể kết nối tài khoản Google.',
+      });
+    } finally {
+      setIsConnectingOAuth(false);
+    }
+  };
+
+  const handleDisconnectGoogleOAuth = () => {
+    clearGoogleSheetConnection();
+    setOauthConnection(null);
+    showToast({
+      type: 'info',
+      message: 'Đã ngắt kết nối Google Sheet cá nhân.',
     });
   };
 
@@ -1119,7 +1209,7 @@ export default function App() {
       ) : (
         <div className="flex min-h-screen flex-col">
           <TopBar
-            hasSheetsUrl={Boolean(sheetsUrl)}
+            hasSheetsUrl={Boolean(oauthConnection || sheetsUrl)}
             onReset={handleReset}
             onOpenSheetsModal={() => setIsSheetsModalOpen(true)}
           />
@@ -1209,7 +1299,12 @@ export default function App() {
           <GoogleSheetModal
             isOpen={isSheetsModalOpen}
             savedUrl={sheetsUrl}
+            oauthConfigured={oauthConfigured}
+            oauthConnection={oauthConnection}
+            isConnectingOAuth={isConnectingOAuth}
             onClose={() => setIsSheetsModalOpen(false)}
+            onConnectOAuth={handleConnectGoogleOAuth}
+            onDisconnectOAuth={handleDisconnectGoogleOAuth}
             onSaveUrl={handleSaveSheetsUrl}
             onClearUrl={handleClearSheetsUrl}
           />

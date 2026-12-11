@@ -47,8 +47,9 @@ export function TopBar({
               className="h-3.5 w-3.5 text-[#ffb74d]"
               aria-hidden="true"
             />
-            <span>Cấu hình Google Sheet</span>
-            {hasSheetsUrl && <span className="sr-only">(Đã kết nối)</span>}
+            <span>
+              {hasSheetsUrl ? 'Đã kết nối Google Sheet' : 'Kết nối Google Sheet'}
+            </span>
           </button>
         </div>
       </div>

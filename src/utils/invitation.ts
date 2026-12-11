@@ -169,10 +169,7 @@ export const DEFAULT_INVITATION: InvitationData = {
 export const REQUIRED_FIELDS: Array<{
   key: keyof InvitationData;
   label: string;
-}> = [
-  { key: 'recipientName', label: 'Tên người nhận' },
-  { key: 'senderName', label: 'Tên người gửi' },
-];
+}> = [{ key: 'recipientName', label: 'Tên người nhận' }];
 
 export function validateInvitation(data: InvitationData): ValidationErrors {
   const errors: ValidationErrors = {};

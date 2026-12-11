@@ -48,7 +48,7 @@ test('buildPngFilename generates clean Vietnamese slug filename', () => {
   );
 });
 
-test('validateInvitation validates required recipientName and senderName fields', () => {
+test('validateInvitation validates required recipientName field', () => {
   const errors = validateInvitation({
     ...DEFAULT_INVITATION,
     recipientName: '   ',
@@ -56,7 +56,7 @@ test('validateInvitation validates required recipientName and senderName fields'
     eventLocation: '',
   });
   assert.equal(errors.recipientName, 'Vui lòng nhập tên người nhận.');
-  assert.equal(errors.senderName, 'Vui lòng nhập tên người gửi.');
+  assert.equal(errors.senderName, undefined);
   assert.equal(errors.eventLocation, undefined);
 
   const okErrors = validateInvitation(DEFAULT_INVITATION);
